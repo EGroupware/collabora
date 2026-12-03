@@ -24,10 +24,24 @@ class Settings
 	/**
 	 * Sub-directories of a settings directory Collabora may write to
 	 */
-	const SETTING_DIRECTORIES = ['autotext', 'wordbook', 'xcu', 'browsersetting', 'viewsetting', 'themes', 'extensions', 'spif'];
+	const SETTING_DIRECTORIES = ['autotext', 'wordbook', 'xcu', 'browsersetting', 'viewsetting', 'themes', 'extensions', 'spif',
+		'serverprivateinfo'];
+
+	/**
+	 * Sub-directories only an admin may read, and only in the systemconfig directory
+	 *
+	 * serverprivateinfo holds the credentials of the electronic signature service, which Collabora's admin
+	 * settings page edits.  Everyone who opens a document gets a token for the settings endpoint, so without
+	 * this anyone could read them.  Such a file is never handed out as a share link, only through this endpoint.
+	 */
+	const ADMIN_ONLY_SETTINGS = ['serverprivateinfo'];
 
 	/**
 	 * Process a request to the settings endpoint
+	 *
+	 * Collabora's settings page does not call us itself: Collabora calls us with the token of the user of the page,
+	 * also to fetch a file for that page.  So what a request may do depends on the user of its token, never on
+	 * where it comes from.
 	 *
 	 * @return Array Map of information as response to the request
 	 */
@@ -37,6 +51,10 @@ class Settings
 		{
 			return $this->fetch();
 		}
+		elseif($_SERVER['REQUEST_METHOD'] == 'GET' && $_GET['fileId'] && !is_numeric($_GET['fileId']))
+		{
+			return $this->read();
+		}
 		elseif($_SERVER['REQUEST_METHOD'] == 'POST' && $_REQUEST['fileId'] && !is_numeric($_REQUEST['fileId']))
 		{
 			return $this->upload();
@@ -45,6 +63,46 @@ class Settings
 		{
 			return $this->delete();
 		}
+	}
+
+	/**
+	 * Is the user of the request an admin
+	 */
+	protected function isAdmin() : bool
+	{
+		return !empty($GLOBALS['egw_info']['user']['apps']['admin']);
+	}
+
+	/**
+	 * May the user of the request read the files of a setting
+	 *
+	 * @param string $setting_name one of self::SETTING_DIRECTORIES
+	 */
+	protected function mayRead(string $setting_name) : bool
+	{
+		return !in_array($setting_name, self::ADMIN_ONLY_SETTINGS, true) || $this->isAdmin();
+	}
+
+	/**
+	 * May the user of the request change the files of a config type
+	 *
+	 * The systemconfig files are used for everyone, so only an admin may change them, whatever rights the
+	 * settings directory gives in the VFS.
+	 *
+	 * @param string $type 'userconfig' or 'systemconfig'
+	 */
+	protected function mayWrite(string $type) : bool
+	{
+		return $type !== 'systemconfig' || $this->isAdmin();
+	}
+
+	/**
+	 * Refuse a request with a status and the reason in Collabora's error header
+	 */
+	protected function refuse(int $status, string $reason) : void
+	{
+		http_response_code($status);
+		header('X-WOPI-ServerError: ' . $reason);
 	}
 
 	protected function fetch()
@@ -72,6 +130,10 @@ class Settings
 				continue;
 			}
 			$setting = substr($setting, 1);
+			if(!$this->mayRead($setting) || in_array($setting, self::ADMIN_ONLY_SETTINGS, true) && $type !== 'systemconfig')
+			{
+				continue;
+			}
 			if(empty($response[$setting]))
 			{
 				$response[$setting] = [];
@@ -79,6 +141,39 @@ class Settings
 			$response[$setting][] = $this->getFileInfo($file);
 		}
 		return $response;
+	}
+
+	/**
+	 * Send the content of a setting file, the link fetch() gives for an admin-only setting
+	 *
+	 * @return null the content is sent directly
+	 */
+	protected function read()
+	{
+		list(, , $type, $setting_name, $file_name) = explode('/', $_GET['fileId']);
+		$path = $this->getSettingPath($type, $setting_name, $file_name);
+		if(!$path)
+		{
+			$this->refuse(400, 'Invalid setting');
+			return null;
+		}
+		if(!$this->mayRead($setting_name))
+		{
+			$this->refuse(403, 'Not allowed');
+			return null;
+		}
+		if(!Vfs::is_readable($path) || ($content = file_get_contents(Vfs::PREFIX . $path)) === false)
+		{
+			$this->refuse(404, 'No such setting');
+			return null;
+		}
+		if(!headers_sent())
+		{
+			header('Content-Type: application/octet-stream');
+			header('Content-Length: ' . strlen($content));
+		}
+		echo $content;
+		return null;
 	}
 
 	protected function upload()
@@ -89,6 +184,11 @@ class Settings
 		{
 			http_response_code(400);
 			header('X-WOPI-ServerError: Invalid setting');
+			return;
+		}
+		if(!$this->mayWrite($type))
+		{
+			$this->refuse(403, 'Only an admin may change the shared settings');
 			return;
 		}
 		$response = [
@@ -219,6 +319,11 @@ class Settings
 			header('X-WOPI-ServerError: Invalid setting');
 			return;
 		}
+		if(!$this->mayWrite($type))
+		{
+			$this->refuse(403, 'Only an admin may change the shared settings');
+			return;
+		}
 		if(!Vfs::file_exists($path) || !Vfs::unlink($path))
 		{
 			http_response_code(500);
@@ -237,7 +342,8 @@ class Settings
 	 * Get the VFS path of a setting file from the parts of a client supplied fileId
 	 *
 	 * The parts are untrusted: only a known setting type and sub-directory are accepted, and the file name
-	 * can not point anywhere but into that sub-directory.
+	 * can not point anywhere but into that sub-directory.  An admin-only setting is only accepted in the
+	 * systemconfig directory.
 	 *
 	 * @param string $type 'userconfig' or 'systemconfig'
 	 * @param string $setting_name one of self::SETTING_DIRECTORIES
@@ -248,6 +354,7 @@ class Settings
 	{
 		$settings_path = $this->getSettingsPath($type);
 		if(!$settings_path || !in_array($setting_name, self::SETTING_DIRECTORIES, true) ||
+			in_array($setting_name, self::ADMIN_ONLY_SETTINGS, true) && $type !== 'systemconfig' ||
 			$file_name === null || $file_name === '' || $file_name === '.' || $file_name === '..')
 		{
 			return null;
@@ -255,13 +362,36 @@ class Settings
 		return $settings_path . '/' . $setting_name . '/' . $file_name;
 	}
 
+	/**
+	 * Link and time of a setting file, as fetch() lists it
+	 *
+	 * A file of an admin-only setting links to read() with the token of the request, so it can only be read
+	 * by whoever may read it: any other file links to a share, which anyone with the link can download.
+	 *
+	 * @param string $file VFS path of the file
+	 * @return array with uri and stamp
+	 */
 	protected function getFileInfo($file)
 	{
 		$mtime = new DateTime(filemtime(Vfs::PREFIX . $file), DateTime::$server_timezone);
 		$mtime->setTimezone(new \DateTimeZone('UTC'));
-		$token = Bo::get_token($file);
+		$setting_name = Vfs::basename(Vfs::dirname($file));
+		if(in_array($setting_name, self::ADMIN_ONLY_SETTINGS, true))
+		{
+			$uri = Framework::getUrl(Framework::link('/collabora/index.php/wopi/settings', [
+				'type'         => 'systemconfig',
+				'fileId'       => '/settings/systemconfig/' . $setting_name . '/' . Vfs::basename($file),
+				'file_name'    => Vfs::basename($file),
+				'access_token' => $_GET['access_token'],
+			]));
+		}
+		else
+		{
+			$token = Bo::get_token($file);
+			$uri = Vfs\Sharing::share2link($token['token']) . '?access_token=' . $_GET['access_token'] . '&file_name=' . urlencode(Vfs::basename($file));
+		}
 		return [
-			'uri'   => Vfs\Sharing::share2link($token['token']) . '?access_token=' . $_GET['access_token'] . '&file_name=' . urlencode(Vfs::basename($file)),
+			'uri'   => $uri,
 			'stamp' => $mtime->format(Files::DATE_FORMAT)
 		];
 	}
