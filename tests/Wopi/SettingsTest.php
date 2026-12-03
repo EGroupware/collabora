@@ -26,7 +26,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * here touches the settings directory configured for the real Collabora.
  *
  * The request is read from $_GET / $_REQUEST (and php://input for the content of an upload), so
- * those are set here and put back afterwards.  An upload that actually writes a file can not be tested, as
+ * those are set here and put back afterwards.  The test user is no admin: what only an admin may do is run in
+ * the admin's own session (asAdmin()), with a scratch directory in the admin's home.  An upload that actually writes a file can not be tested, as
  * php://input can not be replaced: the parts of it that can be tested are the rejections.
  */
 class SettingsTest extends LoggedInTest
@@ -50,10 +51,15 @@ class SettingsTest extends LoggedInTest
 	 */
 	protected array $created = [];
 
+	/**
+	 * Directories a test made, removed after it if empty, as their time would be the newest change for the next test
+	 */
+	protected array $created_dirs = [];
+
 	protected function setUp() : void
 	{
 		parent::setUp();
-		$this->saved_globals = [$_GET, $_REQUEST];
+		$this->saved_globals = [$_GET, $_REQUEST, $_SERVER['REQUEST_METHOD'] ?? null];
 
 		if(!static::$root)
 		{
@@ -66,6 +72,7 @@ class SettingsTest extends LoggedInTest
 		}
 		$this->dir = static::$root;
 		$this->created = [];
+		$this->created_dirs = [];
 
 		$this->settings = $this->settingsFor($this->dir);
 	}
@@ -79,7 +86,14 @@ class SettingsTest extends LoggedInTest
 				Vfs::unlink($file);
 			}
 		}
-		[$_GET, $_REQUEST] = $this->saved_globals;
+		foreach(array_reverse($this->created_dirs) as $dir)
+		{
+			if(Vfs::is_dir($dir) && !Vfs::find($dir, ['mindepth' => 1]))
+			{
+				Vfs::rmdir($dir);
+			}
+		}
+		[$_GET, $_REQUEST, $_SERVER['REQUEST_METHOD']] = $this->saved_globals;
 		parent::tearDown();
 	}
 
@@ -131,6 +145,10 @@ class SettingsTest extends LoggedInTest
 		$dir = $this->dir . '/' . $type . '/' . $setting;
 		if(!Vfs::is_dir($dir))
 		{
+			for($parent = $dir; $parent !== $this->dir && !Vfs::is_dir($parent); $parent = Vfs::dirname($parent))
+			{
+				array_unshift($this->created_dirs, $parent);
+			}
 			Vfs::mkdir($dir, null, STREAM_MKDIR_RECURSIVE);
 		}
 		$this->assertNotFalse(file_put_contents(Vfs::PREFIX . $dir . '/' . $name, $content), 'Unable to create test file');
@@ -149,6 +167,10 @@ class SettingsTest extends LoggedInTest
 				$this->dir . '/systemconfig/' . $setting . '/Mein Wörterbuch.dic',
 				$this->call($this->settings, 'getSettingPath', 'systemconfig', $setting, 'Mein Wörterbuch.dic')
 			);
+			if(in_array($setting, Settings::ADMIN_ONLY_SETTINGS, true))
+			{
+				continue;
+			}
 			$this->assertEquals(
 				$this->dir . '/userconfig/' . $setting . '/a.dic',
 				$this->call($this->settings, 'getSettingPath', 'userconfig', $setting, 'a.dic')
@@ -169,6 +191,7 @@ class SettingsTest extends LoggedInTest
 			'file is directory'      => ['systemconfig', 'wordbook', '.'],
 			'empty file'             => ['systemconfig', 'wordbook', ''],
 			'no file'                => ['systemconfig', 'wordbook', null],
+			'admin-only as user'     => ['userconfig', 'serverprivateinfo', 'serverprivateinfo.json'],
 		];
 	}
 
@@ -261,8 +284,8 @@ class SettingsTest extends LoggedInTest
 
 	public function testDeleteRemovesTheFile()
 	{
-		$file = $this->addSetting('systemconfig', 'wordbook', 'delete me.dic');
-		$_REQUEST['fileId'] = '/settings/systemconfig/wordbook/delete me.dic';
+		$file = $this->addSetting('userconfig', 'wordbook', 'delete me.dic');
+		$_REQUEST['fileId'] = '/settings/userconfig/wordbook/delete me.dic';
 
 		$result = $this->call($this->settings, 'delete');
 
@@ -327,7 +350,7 @@ class SettingsTest extends LoggedInTest
 
 	public function testDeleteOfAMissingFileFails()
 	{
-		$_REQUEST['fileId'] = '/settings/systemconfig/wordbook/never-there.dic';
+		$_REQUEST['fileId'] = '/settings/userconfig/wordbook/never-there.dic';
 		$this->assertNull($this->call($this->settings, 'delete'));
 	}
 
@@ -374,6 +397,143 @@ class SettingsTest extends LoggedInTest
 		$this->call($this->settings, 'withoutWorldWrite', [$file]);
 		Vfs::clearstatcache();
 		$this->assertEquals(0640, Vfs::stat($file)['mode'] & 0777);
+	}
+
+	/**
+	 * A GET of a setting file through the endpoint, as the link of an admin-only setting asks for it
+	 *
+	 * @return string what was sent
+	 */
+	protected function readThroughEndpoint(Settings $settings, string $fileId) : string
+	{
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$_GET = ['type' => 'systemconfig', 'fileId' => $fileId, 'access_token' => 'not-a-real-token'];
+		ob_start();
+		try
+		{
+			$this->assertNull($settings->process(), 'A file is sent, not answered as JSON');
+		}
+		finally
+		{
+			$sent = ob_get_clean();
+		}
+		return $sent;
+	}
+
+	/**
+	 * Run $callback as the admin, with Settings kept in a scratch directory in the admin's home
+	 *
+	 * @param callable $callback gets the Settings and the scratch directory
+	 */
+	protected function asAdminWithScratch(callable $callback) : void
+	{
+		$this->asAdmin(function() use ($callback)
+		{
+			$this->assertNotEmpty($GLOBALS['egw_info']['user']['apps']['admin'] ?? null, 'The admin test account is no admin');
+			$dir = Vfs::get_home_dir() . '/zz-collabora-settings-admin-test';
+			Vfs::mkdir($dir . '/systemconfig/serverprivateinfo', null, STREAM_MKDIR_RECURSIVE);
+			try
+			{
+				$callback($this->settingsFor($dir), $dir);
+			}
+			finally
+			{
+				Vfs::remove($dir);
+			}
+		});
+	}
+
+	/**
+	 * The eSignature credentials are not listed to a user who is no admin, the other shared settings are
+	 */
+	public function testAdminOnlySettingIsNotListedToAUser()
+	{
+		$this->assertEmpty($GLOBALS['egw_info']['user']['apps']['admin'] ?? null, 'The test user must be no admin');
+		$_GET = ['type' => 'systemconfig', 'access_token' => 'not-a-real-token'];
+		$this->addSetting('systemconfig', 'serverprivateinfo', 'serverprivateinfo.json', '{"ESignatureSecret":"s3cret"}');
+		$this->addSetting('systemconfig', 'wordbook', 'shared.dic');
+
+		$result = $this->call($this->settings, 'fetch');
+
+		$this->assertArrayNotHasKey('serverprivateinfo', $result);
+		$this->assertCount(1, $result['wordbook'], 'The other shared settings are listed as before');
+	}
+
+	/**
+	 * Asking for the eSignature credentials directly gets a user who is no admin nothing
+	 */
+	public function testAdminOnlySettingCanNotBeReadByAUser()
+	{
+		$this->addSetting('systemconfig', 'serverprivateinfo', 'serverprivateinfo.json', '{"ESignatureSecret":"s3cret"}');
+
+		$sent = $this->readThroughEndpoint($this->settings, '/settings/systemconfig/serverprivateinfo/serverprivateinfo.json');
+
+		$this->assertSame('', $sent);
+	}
+
+	/**
+	 * A user who is no admin can not change or remove the shared settings, whatever the VFS allows
+	 */
+	public function testUserCanNotChangeSharedSettings()
+	{
+		$file = $this->addSetting('systemconfig', 'wordbook', 'shared.dic', 'kept');
+		$this->assertTrue(Vfs::is_writable($file), 'The VFS lets the test user write, only the endpoint refuses');
+
+		$_REQUEST['fileId'] = '/settings/systemconfig/wordbook/shared.dic';
+		$this->assertNull($this->call($this->settings, 'delete'));
+		$this->assertTrue(Vfs::file_exists($file), 'A user deleted a shared setting');
+
+		foreach(['/settings/systemconfig/wordbook/shared.dic', '/settings/systemconfig/extensions/new.zip',
+			'/settings/systemconfig/serverprivateinfo/serverprivateinfo.json'] as $fileId)
+		{
+			$_REQUEST['fileId'] = $fileId;
+			$this->assertNull($this->call($this->settings, 'upload'), "$fileId was not refused");
+		}
+		$this->assertSame('kept', file_get_contents(Vfs::PREFIX . $file));
+		$this->assertEquals([$file], Vfs::find($this->dir . '/systemconfig', ['type' => 'f']));
+	}
+
+	/**
+	 * The admin gets the eSignature credentials listed with a link to this endpoint, not to a share, and can read them
+	 */
+	public function testAdminListsAndReadsAdminOnlySetting()
+	{
+		$this->asAdminWithScratch(function(Settings $settings, string $dir)
+		{
+			$file = $dir . '/systemconfig/serverprivateinfo/serverprivateinfo.json';
+			$this->assertNotFalse(file_put_contents(Vfs::PREFIX . $file, '{"ESignatureSecret":"s3cret"}'));
+			$_GET = ['type' => 'systemconfig', 'access_token' => 'not-a-real-token'];
+
+			$result = $this->call($settings, 'fetch');
+
+			$this->assertCount(1, $result['serverprivateinfo'] ?? [], 'Not listed to the admin');
+			$uri = $result['serverprivateinfo'][0]['uri'];
+			$this->assertStringContainsString('/collabora/index.php/wopi/settings', $uri);
+			$this->assertStringNotContainsString('share.php', $uri);
+			$this->assertStringContainsString('file_name=serverprivateinfo.json', $uri);
+			// no host on the command line ("http:///..."), which parse_url() does not take
+			parse_str(explode('?', $uri, 2)[1] ?? '', $query);
+			$this->assertEquals('/settings/systemconfig/serverprivateinfo/serverprivateinfo.json', $query['fileId']);
+			$this->assertEquals('not-a-real-token', $query['access_token']);
+
+			$this->assertSame('{"ESignatureSecret":"s3cret"}', $this->readThroughEndpoint($settings, $query['fileId']));
+		});
+	}
+
+	/**
+	 * The admin can remove a shared setting
+	 */
+	public function testAdminCanDeleteSharedSettings()
+	{
+		$this->asAdminWithScratch(function(Settings $settings, string $dir)
+		{
+			$file = $dir . '/systemconfig/serverprivateinfo/serverprivateinfo.json';
+			$this->assertNotFalse(file_put_contents(Vfs::PREFIX . $file, '{}'));
+			$_REQUEST['fileId'] = '/settings/systemconfig/serverprivateinfo/serverprivateinfo.json';
+
+			$this->assertEquals('success', $this->call($settings, 'delete')['status'] ?? null);
+			$this->assertFalse(Vfs::file_exists($file));
+		});
 	}
 
 	/**
