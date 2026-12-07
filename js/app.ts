@@ -447,6 +447,11 @@ class collaboraAPP extends EgwApp
 
 	// Mime types supported for export/save as the openned file
 	private export_formats : object = {};
+	// Path sent to the editor by Save As, until the editor has switched to that file.  It never does
+	// for an export (eg. PDF or EPUB), the open document stays the one we started with.
+	private pending_save_as_path : string | null = null;
+	// The editor tells us the name of the document it loads
+	private editor_reports_doc_name : boolean = false;
 	private load: boolean;
 
 	/**
@@ -793,6 +798,11 @@ class collaboraAPP extends EgwApp
 					this._customize_editor();
 					this.load = true;
 				}
+				// Editors not telling us the document name: a (re)load after Save As is all we get
+				if(message.Values.Status === 'Document_Loaded' && !this.editor_reports_doc_name)
+				{
+					this._save_as_done();
+				}
 				if (message.Values.Status === 'Frame_Ready')
 				{
 					// If current app is filemanager, refresh it.  Don't refresh non-visible nm or it will be blank.
@@ -803,6 +813,15 @@ class collaboraAPP extends EgwApp
 						// in save as changes.
 						if (nm) nm.applyFilters();
 					}
+				}
+				break;
+
+			case "Doc_Title":
+				// Sent when the editor loads a document, so also after Save As switched it to the new file
+				if(message.Values && message.Values.DocName)
+				{
+					this.editor_reports_doc_name = true;
+					this._save_as_done(message.Values.DocName);
 				}
 				break;
 
@@ -818,7 +837,8 @@ class collaboraAPP extends EgwApp
 			case "UI_SaveAs":
 				if(message.Values.Id === 'egwSaveAs' || message.MessageId === 'UI_SaveAs')
 				{
-					this.on_save_as();
+					// File > Export As sends the chosen format (eg. "pdf") along, Save As does not
+					this.on_save_as(message.MessageId === 'UI_SaveAs' ? message.Values.format : undefined);
 				}
 				switch(message.Values.Id)
 				{
@@ -849,8 +869,15 @@ class collaboraAPP extends EgwApp
 						// Collabora doesn't admit to PDF, force it in anyway
 						message.Values.push({Label: 'PDF', Format: 'pdf'});
 					}
+					// Formats the editor can write but not open are missing from discovery
+					const export_only = {epub: 'application/epub+zip'};
 					for(let i in message.Values)
 					{
+						const format = message.Values[i]['Format'];
+						if(export_only[format])
+						{
+							this.export_formats[export_only[format]] = {ext: format};
+						}
 						for(let j in discovery)
 						{
 							if(discovery[j]['ext'] == message.Values[i]['Format'])
@@ -970,16 +997,23 @@ class collaboraAPP extends EgwApp
 	}
 
 	/**
-	 * Handle click on Save As
+	 * Handle click on Save As, or on one of the formats of Export As
+	 *
+	 * @param {string} format file extension of the format to preselect, eg. "pdf" for Export As > PDF.
+	 * 	The format of the open file is preselected if it is not given, or not one we can save as.
 	 */
-	on_save_as()
+	on_save_as(format? : string)
 	{
 		let filepath = this.et2.getArrayMgr('content').getEntry('path', true);
 		let parts = (<collaboraFilemanagerAPP><unknown>app.filemanager).basename(filepath).split('.');
 		let ext = parts.pop();
 		let filename = parts.join('.');
+		if(format && Object.values(this.export_formats).some((f : any) => f.ext == format))
+		{
+			ext = format;
+		}
 
-		// select current mime-type
+		// select requested or current mime-type
 		let mime_types = [];
 		for(let mime in this.export_formats) {
 			let type = {value: mime, label: mime /*, icon: this.export_formats[mime].favIconUrl*/};
@@ -1022,15 +1056,45 @@ class collaboraAPP extends EgwApp
 			}
 			if(file_path)
 			{
-				// Update our value for path, or next time we do something with it (Save as again, email)
-				// it will be the original value
-				this.et2.getArrayMgr('content').data.path = file_path;
+				// Our value for path is updated once the editor has switched to the new file, see _save_as_done()
+				this.pending_save_as_path = file_path;
 
 				this.WOPIPostMessage('Action_SaveAs', {
 					Filename: file_path
 				});
 			}
 		});
+	}
+
+	/**
+	 * The editor loaded a document: if that is the file of a pending Save As, it is our path from now on
+	 *
+	 * Without this, the next thing we do with the path (Save As again, mail) would use the original file.
+	 * An export never gets here with its file name, as the editor keeps the original document open.
+	 *
+	 * @param {string} doc_name file name of the loaded document, if the editor told us
+	 */
+	_save_as_done(doc_name? : string)
+	{
+		if(!this.pending_save_as_path)
+		{
+			return;
+		}
+		const name = (<collaboraFilemanagerAPP><unknown>app.filemanager).basename(this.pending_save_as_path);
+		let decoded = doc_name;
+		try
+		{
+			decoded = decodeURIComponent(doc_name ?? '');
+		}
+		catch(e)
+		{
+			// a literal % in the name, compare it as it is
+		}
+		if(typeof doc_name === 'undefined' || doc_name === name || decoded === name)
+		{
+			this.et2.getArrayMgr('content').data.path = this.pending_save_as_path;
+			this.pending_save_as_path = null;
+		}
 	}
 
 	/**
