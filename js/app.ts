@@ -611,7 +611,7 @@ class collaboraAPP extends EgwApp
 				"--co-settings-background-hover: #e8e8e8;"
 		}))
 		*/
-		jQuery('body').append(form_html);
+		document.body.append(form_html);
 		(<HTMLFormElement>document.getElementById('form')).submit();
 		form_html.remove();
 
